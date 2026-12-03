@@ -39,13 +39,14 @@ The snip is copied to the clipboard immediately and saved as a PNG to **Pictures
 
 | Tool | Key | How |
 | --- | --- | --- |
+| Select & move | **S** | Click any mark (text, arrow, box, number, zoom callout…) to select it, then drag it somewhere else. **Delete** removes it, arrow keys nudge it (Shift = 10 px), clicking a color recolors it, and clicking a selected label again edits its words. All undoable |
 | Pen | **P** | Draw freely |
 | Marker | **H** | Highlight |
 | Arrow | **A** | Drag from tail to tip for a straight arrow; Shift = snap to 0/45/90° |
 | Curved arrow | **V** | Draw any path and the arrow follows it as a smooth curve |
 | Box | **R** | Drag; Shift = square |
 | Circle | **O** | Drag; stretch for an oval, Shift = perfect circle |
-| Text | **T** | Click, type, press Enter |
+| Text | **T** | Click, type, press Enter. Click an existing label to edit it |
 | Number | **N** | Click to drop 1, 2, 3… badges |
 | Measure | **M** | Draw along something of known length and type its real length (e.g. `20' 6"` or `5 m`); every line after that shows real lengths. Click Measure again to reset the scale |
 | Zoom | **Z** | Drag around a small detail, then click where the 2× magnified copy should go |
