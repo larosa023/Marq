@@ -49,6 +49,7 @@ const COLORS: [u32; 5] = [
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tool {
+    Select,
     Pen,
     Highlighter,
     Arrow,
@@ -65,7 +66,8 @@ enum Tool {
 }
 
 /// Toolbar order, name, and shortcut key.
-const TOOLS: [(Tool, &str, char); 13] = [
+const TOOLS: [(Tool, &str, char); 14] = [
+    (Tool::Select, "Select & move", 'S'),
     (Tool::Pen, "Pen", 'P'),
     (Tool::Highlighter, "Marker", 'H'),
     (Tool::Arrow, "Arrow", 'A'),
@@ -105,6 +107,7 @@ enum Btn {
     Copy,
 }
 
+#[derive(Clone)]
 struct Stroke {
     tool: Tool,
     color: u32,
@@ -159,6 +162,35 @@ struct TextEntry {
     at: (f32, f32), // image-space top-left
     color: u32,
     purpose: Purpose,
+    /// Editing an existing label: where it was and what it was (restored on Esc).
+    replacing: Option<(usize, Stroke)>,
+}
+
+/// Which part of a mark is being moved: all of it, or one half of a zoom callout.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Part {
+    All,
+    ZoomDetail,  // the outlined detail (points 0 and 1)
+    ZoomCallout, // the magnified copy (point 2)
+}
+
+/// One undoable change.
+enum Edit {
+    Add, // a mark added at the end
+    Move { idx: usize, part: Part, d: (f32, f32) },
+    Delete { idx: usize, stroke: Stroke },
+    Replace { idx: usize, old: Stroke }, // text edited, recolored
+    Crop,
+}
+
+/// A mark being dragged with the Select tool.
+struct Moving {
+    idx: usize,
+    part: Part,
+    stroke: Stroke,          // taken out of `strokes` while it moves
+    orig: Vec<(f32, f32)>,
+    start: (f32, f32),       // image point where the drag began
+    d: (f32, f32),
 }
 
 /// A zoom callout whose detail has been picked and is now following the mouse.
@@ -176,6 +208,11 @@ struct Editor {
     back: Option<Dib>,      // persistent client-sized back buffer
     strokes: Vec<Stroke>,
     crops: Vec<(Dib, Vec<Stroke>)>, // what each crop replaced, for undo
+    history: Vec<Edit>,     // undo steps, newest last
+    sel: Option<(usize, Part)>, // selected mark (Select tool)
+    press: Option<(i32, i32, usize, Part, bool)>, // mouse down on a mark: where, which, was it already selected
+    moving: Option<Moving>,
+    nudging: bool,          // arrow keys held: one undo step for the slide
     current: Option<Stroke>,
     current_dirty: RECT,    // screen-space bounds the current stroke has painted
     entry: Option<TextEntry>,
@@ -251,6 +288,11 @@ pub fn open(img: Image, saved: Option<std::path::PathBuf>) {
         back: None,
         strokes: Vec::new(),
         crops: Vec::new(),
+        history: Vec::new(),
+        sel: None,
+        press: None,
+        moving: None,
+        nudging: false,
         current: None,
         current_dirty: RECT::default(),
         entry: None,
@@ -330,7 +372,7 @@ fn base_width(tool: Tool) -> f32 {
         Tool::Zoom => 3.0,
         Tool::Blur => 12.0, // mosaic block size
         Tool::Redact => 1.0,
-        Tool::Crop => 1.5,
+        Tool::Crop | Tool::Select => 1.5,
     }
 }
 
@@ -483,7 +525,7 @@ fn render(dc: HDC, s: &Stroke, m: Map) {
                 let _ = DeleteObject(brush.into());
             }
         }
-        Tool::Zoom | Tool::Blur | Tool::Crop => {}
+        Tool::Zoom | Tool::Blur | Tool::Crop | Tool::Select => {}
     }
 }
 
@@ -685,6 +727,16 @@ fn draw_icon(g: &Graphics, t: Tool, cx: f32, cy: f32, dpi: u32, c: u32) {
     let u = |v: f32| scf(v, dpi);
     let lw = u(1.7);
     match t {
+        Tool::Select => {
+            // A mouse pointer.
+            let p = |x: f32, y: f32| (cx + u(x), cy + u(y));
+            g.polyline(
+                &[p(-4.5, -7.5), p(-4.5, 6.0), p(-1.2, 2.8), p(1.5, 8.0), p(3.6, 7.0), p(1.0, 2.0), p(5.5, 1.6), p(-4.5, -7.5)],
+                u(1.5),
+                c,
+                false,
+            );
+        }
         Tool::Pen => {
             g.line(cx - u(6.0), cy + u(6.0), cx + u(5.0), cy - u(5.0), u(2.2), c);
             g.fill_ellipse(cx - u(6.5), cy + u(6.5), u(1.4), c);
@@ -777,11 +829,21 @@ fn hint_text(st: &Editor) -> String {
         return "Click where the zoomed copy goes \u{00B7} Esc cancels".into();
     }
     match st.tool {
+        Tool::Select => match st.sel.and_then(|(i, _)| st.strokes.get(i)) {
+            Some(s) if s.tool == Tool::Text => {
+                "Drag to move \u{00B7} click again to edit the words \u{00B7} Delete removes \u{00B7} arrows nudge".into()
+            }
+            Some(s) if matches!(s.tool, Tool::Blur | Tool::Redact) => {
+                "Drag to move \u{00B7} Delete removes \u{00B7} arrows nudge".into()
+            }
+            Some(_) => "Drag to move \u{00B7} Delete removes \u{00B7} arrows nudge \u{00B7} pick a color to recolor".into(),
+            None => "Click any mark to select it, then drag it where you want".into(),
+        },
         Tool::Arrow => "Drag from tail to tip \u{00B7} Shift = snap to 45\u{00B0}".into(),
         Tool::Curve => "Draw the path the arrow should follow".into(),
         Tool::Rect => "Shift = perfect square".into(),
         Tool::Ellipse => "Stretch for an oval \u{00B7} Shift = perfect circle".into(),
-        Tool::Text => "Click, type, press Enter".into(),
+        Tool::Text => "Click, type, press Enter \u{00B7} click a label to edit it".into(),
         Tool::Number => format!("Click to place {}", count_numbers(st) + 1),
         Tool::Measure if st.cal.is_none() || st.recalibrate => {
             "Draw along a known length to set the scale".into()
@@ -1044,29 +1106,411 @@ fn committed_changed(hwnd: HWND, st: &mut Editor) {
 fn commit(hwnd: HWND, st: &mut Editor, s: Stroke) {
     apply_stroke(&st.committed, &s);
     st.strokes.push(s);
+    st.history.push(Edit::Add);
+    st.sel = None;
     committed_changed(hwnd, st);
 }
 
 fn busy(st: &Editor) -> bool {
-    st.current.is_some() || st.entry.is_some() || st.zoom.is_some()
+    st.current.is_some() || st.entry.is_some() || st.zoom.is_some() || st.moving.is_some()
 }
 
 fn undo(hwnd: HWND, st: &mut Editor) {
     if busy(st) {
         return;
     }
-    if st.strokes.pop().is_some() {
-        rebuild_committed(st);
+    let Some(e) = st.history.pop() else { return };
+    st.sel = None;
+    match e {
+        Edit::Add => {
+            st.strokes.pop();
+        }
+        Edit::Move { idx, part, d } => {
+            if let Some(s) = st.strokes.get_mut(idx) {
+                translate(s, part, (-d.0, -d.1));
+            }
+        }
+        Edit::Delete { idx, stroke } => {
+            let idx = idx.min(st.strokes.len());
+            st.strokes.insert(idx, stroke);
+        }
+        Edit::Replace { idx, old } => {
+            if let Some(s) = st.strokes.get_mut(idx) {
+                *s = old;
+            }
+        }
+        Edit::Crop => {
+            let Some((base, strokes)) = st.crops.pop() else { return };
+            st.base = base;
+            st.strokes = strokes;
+            rebuild_committed(st);
+            st.mag = 1.0;
+            st.view = RECT::default();
+            layout(hwnd, st);
+            invalidate_all(hwnd);
+            committed_changed(hwnd, st);
+            return;
+        }
+    }
+    rebuild_committed(st);
+    committed_changed(hwnd, st);
+}
+
+// ---------------------------------------------------------------------------
+// Select & move: pick up any mark and drag it somewhere else, nudge it with the
+// arrow keys, recolor it, delete it, or (text) click it again to edit the words.
+// ---------------------------------------------------------------------------
+
+/// Shortest distance from `p` to the segment a–b.
+fn seg_dist(p: (f32, f32), a: (f32, f32), b: (f32, f32)) -> f32 {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let len2 = dx * dx + dy * dy;
+    if len2 < 1e-6 {
+        return dist(p, a);
+    }
+    let t = (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / len2).clamp(0.0, 1.0);
+    dist(p, (a.0 + dx * t, a.1 + dy * t))
+}
+
+fn poly_dist(p: (f32, f32), pts: &[(f32, f32)]) -> f32 {
+    if pts.len() == 1 {
+        return dist(p, pts[0]);
+    }
+    pts.windows(2).map(|w| seg_dist(p, w[0], w[1])).fold(f32::MAX, f32::min)
+}
+
+type Box4 = (f32, f32, f32, f32);
+
+fn bbox(pts: &[(f32, f32)], pad: f32) -> Box4 {
+    let b = pts.iter().fold((f32::MAX, f32::MAX, f32::MIN, f32::MIN), |b, p| {
+        (b.0.min(p.0), b.1.min(p.1), b.2.max(p.0), b.3.max(p.1))
+    });
+    (b.0 - pad, b.1 - pad, b.2 + pad, b.3 + pad)
+}
+
+fn box_union(a: Box4, b: Box4) -> Box4 {
+    (a.0.min(b.0), a.1.min(b.1), a.2.max(b.2), a.3.max(b.3))
+}
+
+fn in_box(p: (f32, f32), b: Box4, pad: f32) -> bool {
+    p.0 >= b.0 - pad && p.0 <= b.2 + pad && p.1 >= b.1 - pad && p.1 <= b.3 + pad
+}
+
+/// A text label's box, in image pixels.
+fn text_box(st: &Editor, s: &Stroke) -> Box4 {
+    let (w, h) = text_size(st.committed.dc, &s.text, s.width, 600);
+    let (x, y) = s.pts[0];
+    (x, y, x + w as f32, y + h as f32)
+}
+
+/// A measure line's length label, in image pixels (as `render_measure` draws it).
+fn measure_pill(st: &Editor, s: &Stroke) -> Option<Box4> {
+    if s.text.is_empty() {
+        return None;
+    }
+    let px = (s.width.max(1.0) * 5.2).max(11.0);
+    let (tw, th) = text_size(st.committed.dc, &s.text, px, 600);
+    let (a, b) = (s.pts[0], s.pts[s.pts.len() - 1]);
+    let (mx, my) = ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
+    let (pw, ph) = (tw as f32 + px * 0.9, th as f32 + px * 0.35);
+    Some((mx - pw / 2.0, my - ph / 2.0, mx + pw / 2.0, my + ph / 2.0))
+}
+
+/// A zoom callout's detail and magnified copy, in image pixels.
+fn zoom_boxes(st: &Editor, s: &Stroke) -> Option<(Box4, Box4)> {
+    if s.pts.len() < 3 {
+        return None;
+    }
+    let src = (s.pts[0].0, s.pts[0].1, s.pts[1].0, s.pts[1].1);
+    Some((src, zoom_dest(src, s.pts[2], st.base.w as f32, st.base.h as f32)))
+}
+
+/// What the selection outline goes around.
+fn item_bounds(st: &Editor, s: &Stroke, part: Part) -> Box4 {
+    match s.tool {
+        Tool::Text => text_box(st, s),
+        Tool::Number => {
+            let (c, w) = (s.pts[0], s.width);
+            (c.0 - w, c.1 - w, c.0 + w, c.1 + w)
+        }
+        Tool::Zoom => match (zoom_boxes(st, s), part) {
+            (Some((src, _)), Part::ZoomDetail) => src,
+            (Some((_, dst)), Part::ZoomCallout) => dst,
+            (Some((src, dst)), Part::All) => box_union(src, dst),
+            (None, _) => bbox(&s.pts, 0.0),
+        },
+        Tool::Measure => {
+            let line = bbox(&s.pts, s.width * 4.0);
+            measure_pill(st, s).map_or(line, |p| box_union(line, p))
+        }
+        Tool::Blur | Tool::Redact => bbox(&s.pts, 0.0),
+        Tool::Arrow | Tool::Curve => bbox(&s.pts, s.width * 2.5),
+        _ => bbox(&s.pts, s.width / 2.0),
+    }
+}
+
+/// Does `p` (image pixels) land on this mark? `inside`: the second, looser pass that
+/// also counts the inside of hollow boxes and circles.
+fn hit(st: &Editor, s: &Stroke, p: (f32, f32), slop: f32, inside: bool) -> Option<Part> {
+    let near = |ok: bool| (ok && !inside).then_some(Part::All);
+    match s.tool {
+        Tool::Pen | Tool::Highlighter => near(poly_dist(p, &s.pts) <= s.width / 2.0 + slop),
+        Tool::Arrow | Tool::Curve => near(poly_dist(p, &s.pts) <= s.width * 1.5 + slop),
+        Tool::Measure => near(
+            poly_dist(p, &s.pts) <= s.width / 2.0 + slop || measure_pill(st, s).is_some_and(|b| in_box(p, b, slop)),
+        ),
+        Tool::Rect => {
+            let b = s.bounds();
+            if inside {
+                return in_box(p, b, 0.0).then_some(Part::All);
+            }
+            let pad = s.width / 2.0 + slop;
+            let deep = p.0 > b.0 + pad && p.0 < b.2 - pad && p.1 > b.1 + pad && p.1 < b.3 - pad;
+            near(in_box(p, b, pad) && !deep)
+        }
+        Tool::Ellipse => {
+            let (x0, y0, x1, y1) = s.bounds();
+            let (rx, ry) = (((x1 - x0) / 2.0).max(1.0), ((y1 - y0) / 2.0).max(1.0));
+            let (dx, dy) = ((p.0 - (x0 + x1) / 2.0) / rx, (p.1 - (y0 + y1) / 2.0) / ry);
+            let nd = (dx * dx + dy * dy).sqrt();
+            if inside {
+                return (nd <= 1.0).then_some(Part::All);
+            }
+            near((nd - 1.0).abs() * rx.min(ry) <= s.width / 2.0 + slop)
+        }
+        Tool::Text => near(in_box(p, text_box(st, s), slop)),
+        Tool::Number => near(dist(p, s.pts[0]) <= s.width + slop),
+        Tool::Blur | Tool::Redact => near(in_box(p, s.bounds(), slop)),
+        Tool::Zoom => {
+            let (src, dst) = zoom_boxes(st, s)?;
+            if inside {
+                None
+            } else if in_box(p, dst, slop) {
+                Some(Part::ZoomCallout)
+            } else if in_box(p, src, slop) {
+                Some(Part::ZoomDetail)
+            } else {
+                None
+            }
+        }
+        Tool::Crop | Tool::Select => None,
+    }
+}
+
+/// The topmost mark under `p`, preferring ink over the inside of hollow shapes.
+fn hit_test(st: &Editor, p: (f32, f32)) -> Option<(usize, Part)> {
+    let slop = scf(6.0, st.dpi) / st.scale;
+    for inside in [false, true] {
+        for (i, s) in st.strokes.iter().enumerate().rev() {
+            if let Some(part) = hit(st, s, p, slop, inside) {
+                return Some((i, part));
+            }
+        }
+    }
+    None
+}
+
+fn part_range(s: &Stroke, part: Part) -> std::ops::Range<usize> {
+    let n = s.pts.len();
+    match part {
+        Part::All => 0..n,
+        Part::ZoomDetail => 0..n.min(2),
+        Part::ZoomCallout => n.min(2)..n,
+    }
+}
+
+fn translate(s: &mut Stroke, part: Part, d: (f32, f32)) {
+    let range = part_range(s, part);
+    for p in &mut s.pts[range] {
+        p.0 += d.0;
+        p.1 += d.1;
+    }
+}
+
+/// Limit a move so the mark can't be dragged off the picture (a zoom's detail must
+/// stay entirely on it; anything else keeps its middle on it).
+fn clamp_move(st: &Editor, s: &Stroke, part: Part, d: (f32, f32)) -> (f32, f32) {
+    let pts = &s.pts[part_range(s, part)];
+    if pts.is_empty() {
+        return (0.0, 0.0);
+    }
+    let (w, h) = (st.base.w as f32, st.base.h as f32);
+    let b = bbox(pts, 0.0);
+    if part == Part::ZoomDetail {
+        return (d.0.clamp(-b.0, (w - b.2).max(-b.0)), d.1.clamp(-b.1, (h - b.3).max(-b.1)));
+    }
+    let (cx, cy) = ((b.0 + b.2) / 2.0, (b.1 + b.3) / 2.0);
+    ((cx + d.0).clamp(0.0, w) - cx, (cy + d.1).clamp(0.0, h) - cy)
+}
+
+/// Lift the pressed mark out of the picture so it can follow the mouse.
+fn start_move(st: &mut Editor, idx: usize, part: Part, start: (f32, f32)) {
+    if idx >= st.strokes.len() {
+        return;
+    }
+    let stroke = st.strokes.remove(idx);
+    let orig = stroke.pts.clone();
+    st.moving = Some(Moving { idx, part, stroke, orig, start, d: (0.0, 0.0) });
+    rebuild_committed(st);
+    rebuild_display(st);
+}
+
+fn drag_move(st: &mut Editor, p: (f32, f32)) {
+    let Some(m) = st.moving.as_ref() else { return };
+    let mut probe = m.stroke.clone();
+    probe.pts = m.orig.clone();
+    let d = clamp_move(st, &probe, m.part, (p.0 - m.start.0, p.1 - m.start.1));
+    if let Some(m) = st.moving.as_mut() {
+        m.d = d;
+        m.stroke.pts = m.orig.clone();
+        translate(&mut m.stroke, m.part, d);
+    }
+}
+
+/// Put the dragged mark back (where it was in the stacking order).
+fn end_move(hwnd: HWND, st: &mut Editor, m: Moving) {
+    let idx = m.idx.min(st.strokes.len());
+    st.strokes.insert(idx, m.stroke);
+    st.sel = Some((idx, m.part));
+    rebuild_committed(st);
+    if m.d.0 != 0.0 || m.d.1 != 0.0 {
+        st.history.push(Edit::Move { idx, part: m.part, d: m.d });
         committed_changed(hwnd, st);
-    } else if let Some((base, strokes)) = st.crops.pop() {
-        st.base = base;
-        st.strokes = strokes;
-        rebuild_committed(st);
-        st.mag = 1.0;
-        st.view = RECT::default();
-        layout(hwnd, st);
-        invalidate_all(hwnd);
-        committed_changed(hwnd, st);
+    } else {
+        rebuild_display(st);
+        invalidate(hwnd, st.view);
+    }
+}
+
+/// Arrow keys: move the selected mark by a screen pixel (10 with Shift).
+fn nudge(hwnd: HWND, st: &mut Editor, dx: f32, dy: f32) {
+    let Some((idx, part)) = st.sel else { return };
+    let Some(s) = st.strokes.get(idx) else { return };
+    let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
+    let step = (if shift { 10.0 } else { 1.0 }) / st.scale;
+    let d = clamp_move(st, s, part, (dx * step, dy * step));
+    if d == (0.0, 0.0) {
+        return;
+    }
+    if let Some(s) = st.strokes.get_mut(idx) {
+        translate(s, part, d);
+    }
+    // Holding an arrow key: one undo step for the whole slide.
+    let merge = st.nudging && matches!(st.history.last(), Some(Edit::Move { idx: i, part: p, .. }) if *i == idx && *p == part);
+    if merge {
+        if let Some(Edit::Move { d: total, .. }) = st.history.last_mut() {
+            total.0 += d.0;
+            total.1 += d.1;
+        }
+    } else {
+        st.history.push(Edit::Move { idx, part, d });
+    }
+    st.nudging = true;
+    rebuild_committed(st);
+    committed_changed(hwnd, st);
+}
+
+fn delete_selected(hwnd: HWND, st: &mut Editor) {
+    let Some((idx, _)) = st.sel.take() else { return };
+    if idx >= st.strokes.len() {
+        return;
+    }
+    let stroke = st.strokes.remove(idx);
+    st.history.push(Edit::Delete { idx, stroke });
+    rebuild_committed(st);
+    committed_changed(hwnd, st);
+}
+
+fn recolor_selected(hwnd: HWND, st: &mut Editor, color: u32) {
+    let Some((idx, _)) = st.sel else { return };
+    let Some(s) = st.strokes.get_mut(idx) else { return };
+    if matches!(s.tool, Tool::Blur | Tool::Redact) || s.color == color {
+        return;
+    }
+    let old = s.clone();
+    s.color = color;
+    st.history.push(Edit::Replace { idx, old });
+    rebuild_committed(st);
+    committed_changed(hwnd, st);
+}
+
+/// Reopen a text label for editing, in place.
+fn edit_label(hwnd: HWND, st: &mut Editor, idx: usize) {
+    if st.strokes.get(idx).map_or(true, |s| s.tool != Tool::Text) {
+        return;
+    }
+    let s = st.strokes.remove(idx);
+    st.sel = None;
+    rebuild_committed(st);
+    rebuild_display(st);
+    invalidate(hwnd, st.view);
+    let (x, y) = view_map(st).p(s.pts[0]);
+    let (x, y) = (x.round() as i32, y.round() as i32);
+    let px = ((s.width * st.scale).round() as i32).clamp(6, 600);
+    unsafe {
+        let _ = DeleteObject(st.edit_font.into());
+    }
+    st.edit_font = font_px(px, 600);
+    let h = px + sc(10, st.dpi);
+    let mut rc = RECT::default();
+    unsafe {
+        let _ = GetClientRect(hwnd, &mut rc);
+    }
+    let w = (st.view.right.min(rc.right) - x).max(sc(160, st.dpi));
+    match create_edit(hwnd, x, y, w, h, st.edit_font) {
+        Some(edit) => unsafe {
+            let t = WStr::new(&s.text);
+            let _ = SetWindowTextW(edit, t.p());
+            SendMessageW(edit, 0x00B1 /* EM_SETSEL */, Some(WPARAM(0)), Some(LPARAM(-1)));
+            st.entry = Some(TextEntry { edit, at: s.pts[0], color: s.color, purpose: Purpose::Label, replacing: Some((idx, s)) });
+        },
+        None => {
+            st.strokes.insert(idx.min(st.strokes.len()), s);
+            rebuild_committed(st);
+            rebuild_display(st);
+        }
+    }
+}
+
+/// A mark being dragged, drawn over the picture.
+fn draw_moving(dc: HDC, st: &Editor, s: &Stroke) {
+    match s.tool {
+        Tool::Zoom if s.pts.len() >= 3 => {
+            let z = ZoomPlacing {
+                src: (s.pts[0].0, s.pts[0].1, s.pts[1].0, s.pts[1].1),
+                at: s.pts[2],
+                color: s.color,
+                width: s.width,
+            };
+            draw_zoom_placing(dc, st, &z);
+        }
+        Tool::Blur => draw_preview(dc, st, s),
+        _ => render(dc, s, view_map(st)),
+    }
+}
+
+/// Outline and corner handles around the selected (or dragged) mark.
+fn draw_selection(dc: HDC, st: &Editor) {
+    let (s, part) = match (&st.moving, st.sel) {
+        (Some(m), _) => (&m.stroke, m.part),
+        (None, Some((i, part))) => match st.strokes.get(i) {
+            Some(s) => (s, part),
+            None => return,
+        },
+        _ => return,
+    };
+    let b = item_bounds(st, s, part);
+    let m = view_map(st);
+    let pad = scf(4.0, st.dpi);
+    let (a, z) = (m.p((b.0, b.1)), m.p((b.2, b.3)));
+    let (x, y, w, h) = (a.0 - pad, a.1 - pad, z.0 - a.0 + pad * 2.0, z.1 - a.1 + pad * 2.0);
+    let Some(g) = Graphics::from_hdc(dc) else { return };
+    g.stroke_round_rect(x, y, w, h, scf(3.0, st.dpi), scf(3.0, st.dpi), argb(120, 0, 0, 0));
+    g.stroke_round_rect(x, y, w, h, scf(3.0, st.dpi), scf(1.5, st.dpi), ACCENT);
+    let k = scf(3.5, st.dpi);
+    for (hx, hy) in [(x, y), (x + w, y), (x, y + h), (x + w, y + h)] {
+        g.fill_round_rect(hx - k, hy - k, k * 2.0, k * 2.0, scf(1.5, st.dpi), argb(255, 255, 255, 255));
+        g.stroke_round_rect(hx - k, hy - k, k * 2.0, k * 2.0, scf(1.5, st.dpi), scf(1.2, st.dpi), ACCENT);
     }
 }
 
@@ -1084,6 +1528,8 @@ fn do_crop(hwnd: HWND, st: &mut Editor, s: &Stroke) {
     let old_base = std::mem::replace(&mut st.base, new_base);
     let old_strokes = std::mem::take(&mut st.strokes);
     st.crops.push((old_base, old_strokes));
+    st.history.push(Edit::Crop);
+    st.sel = None;
     rebuild_committed(st);
     st.mag = 1.0; // the picture changed size: show all of it
     st.view = RECT::default();
@@ -1101,8 +1547,16 @@ fn press(hwnd: HWND, st: &mut Editor, b: Btn) {
                 st.recalibrate = true;
             }
             st.tool = t;
+            if t != Tool::Select && st.sel.take().is_some() {
+                invalidate(hwnd, st.view);
+            }
         }
-        Btn::Color(i) => st.color = i,
+        Btn::Color(i) => {
+            st.color = i;
+            if st.tool == Tool::Select && !busy(st) {
+                recolor_selected(hwnd, st, COLORS[i]);
+            }
+        }
         Btn::Size => st.size = (st.size + 1) % 3,
         Btn::Undo => undo(hwnd, st),
         Btn::Copy => copy_now(hwnd, st),
@@ -1300,6 +1754,10 @@ fn paint(hwnd: HWND, st: &mut Editor) {
             if let Some(z) = &st.zoom {
                 draw_zoom_placing(back.dc, st, z);
             }
+            if let Some(m) = &st.moving {
+                draw_moving(back.dc, st, &m.stroke);
+            }
+            draw_selection(back.dc, st);
             let _ = RestoreDC(back.dc, saved);
         }
 
@@ -1431,7 +1889,7 @@ fn begin_text(hwnd: HWND, st: &mut Editor, x: i32, y: i32) {
     }
     let w = (st.view.right.min(rc.right) - x).max(sc(160, st.dpi));
     if let Some(edit) = create_edit(hwnd, x, y, w, h, st.edit_font) {
-        st.entry = Some(TextEntry { edit, at, color: COLORS[st.color], purpose: Purpose::Label });
+        st.entry = Some(TextEntry { edit, at, color: COLORS[st.color], purpose: Purpose::Label, replacing: None });
     }
 }
 
@@ -1455,7 +1913,7 @@ fn begin_scale_entry(hwnd: HWND, st: &mut Editor, s: Stroke) {
         SendMessageW(edit, EM_SETCUEBANNER, Some(WPARAM(1)), Some(LPARAM(cue.0.as_ptr() as isize)));
     }
     st.pending_measure = Some(s);
-    st.entry = Some(TextEntry { edit, at, color: argb(255, 245, 245, 250), purpose: Purpose::Scale });
+    st.entry = Some(TextEntry { edit, at, color: argb(255, 245, 245, 250), purpose: Purpose::Scale, replacing: None });
     invalidate(hwnd, st.view);
     invalidate(hwnd, bar_rect(hwnd, st));
 }
@@ -1479,6 +1937,28 @@ fn end_text(hwnd: HWND, st: &mut Editor, keep: bool, refocus: bool) {
         }
     }
     match entry.purpose {
+        Purpose::Label if entry.replacing.is_some() => {
+            let (idx, old) = entry.replacing.unwrap();
+            let idx = idx.min(st.strokes.len());
+            if !keep || text == old.text {
+                // Unchanged (or Esc): put it back as it was.
+                st.strokes.insert(idx, old);
+                rebuild_committed(st);
+                rebuild_display(st);
+            } else if text.trim().is_empty() {
+                // Emptied: the label is gone.
+                st.history.push(Edit::Delete { idx, stroke: old });
+                rebuild_committed(st);
+                committed_changed(hwnd, st);
+            } else {
+                let mut s = old.clone();
+                s.text = text;
+                st.strokes.insert(idx, s);
+                st.history.push(Edit::Replace { idx, old });
+                rebuild_committed(st);
+                committed_changed(hwnd, st);
+            }
+        }
         Purpose::Label => {
             if keep && !text.trim().is_empty() {
                 let s = Stroke {
@@ -1625,8 +2105,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     IDC_SIZEALL
                 } else if p.y >= sc(BAR_H, st.dpi) && pt_in(&st.view, p.x, p.y) {
                     match st.tool {
-                        Tool::Text => IDC_IBEAM,
                         _ if st.zoom.is_some() => IDC_HAND,
+                        Tool::Select if st.moving.is_some() || st.press.is_some() => IDC_SIZEALL,
+                        Tool::Select if hit_test(st, to_image_space(st, p.x, p.y)).is_some() => IDC_SIZEALL,
+                        Tool::Select => IDC_ARROW,
+                        Tool::Text => IDC_IBEAM,
                         _ => IDC_CROSS,
                     }
                 } else if st.buttons.iter().any(|(_, r)| pt_in(r, p.x, p.y)) {
@@ -1658,11 +2141,31 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 press(hwnd, st, b);
                 return LRESULT(0);
             }
-            if pt_in(&st.view, x, y) && st.current.is_none() {
+            if pt_in(&st.view, x, y) && st.current.is_none() && st.moving.is_none() {
                 st.note = None;
                 match st.tool {
+                    Tool::Select => {
+                        match hit_test(st, to_image_space(st, x, y)) {
+                            Some((i, part)) => {
+                                let was = st.sel == Some((i, part));
+                                st.sel = Some((i, part));
+                                st.press = Some((x, y, i, part, was));
+                                SetCapture(hwnd);
+                            }
+                            None => st.sel = None,
+                        }
+                        st.nudging = false;
+                        invalidate(hwnd, st.view);
+                        invalidate(hwnd, bar_rect(hwnd, st));
+                        return LRESULT(0);
+                    }
                     Tool::Text => {
-                        begin_text(hwnd, st, x, y);
+                        // Clicking an existing label edits it; anywhere else starts a new one.
+                        let p = to_image_space(st, x, y);
+                        match hit_test(st, p).filter(|(i, _)| st.strokes[*i].tool == Tool::Text) {
+                            Some((i, _)) => edit_label(hwnd, st, i),
+                            None => begin_text(hwnd, st, x, y),
+                        }
                         return LRESULT(0);
                     }
                     Tool::Number => {
@@ -1714,6 +2217,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if let Some(z) = st.zoom.as_mut() {
                     z.at = p;
                 }
+                invalidate(hwnd, st.view);
+                return LRESULT(0);
+            }
+            if let Some((px, py, i, part, _)) = st.press {
+                if st.moving.is_none() {
+                    // A few pixels of wobble is still a click (and keeps text editable).
+                    let th = sc(3, st.dpi);
+                    if (x - px).abs() <= th && (y - py).abs() <= th {
+                        return LRESULT(0);
+                    }
+                    let start = to_image_space(st, px, py);
+                    start_move(st, i, part, start);
+                }
+                drag_move(st, to_image_space(st, x, y));
                 invalidate(hwnd, st.view);
                 return LRESULT(0);
             }
@@ -1779,6 +2296,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_LBUTTONUP => {
+            if let Some((_, _, i, _, was)) = st.press.take() {
+                let moved = st.moving.take();
+                let _ = ReleaseCapture();
+                match moved {
+                    Some(m) => end_move(hwnd, st, m),
+                    // A second click on a selected label: edit its words.
+                    None if was && st.strokes.get(i).is_some_and(|s| s.tool == Tool::Text) => edit_label(hwnd, st, i),
+                    None => {}
+                }
+                return LRESULT(0);
+            }
             finish_stroke(hwnd, st);
             LRESULT(0)
         }
@@ -1822,6 +2350,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             cancel_zoom(hwnd, st);
             LRESULT(0)
         }
+        WM_CAPTURECHANGED if st.press.is_some() && HWND(lp.0 as *mut _) != hwnd => {
+            st.press = None;
+            if let Some(m) = st.moving.take() {
+                end_move(hwnd, st, m);
+            }
+            LRESULT(0)
+        }
         WM_CAPTURECHANGED if st.panning.is_some() && HWND(lp.0 as *mut _) != hwnd => {
             st.panning = None;
             LRESULT(0)
@@ -1839,6 +2374,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if key == VK_ESCAPE {
                 if st.zoom.is_some() {
                     cancel_zoom(hwnd, st);
+                } else if st.press.is_some() {
+                    // Esc mid-drag: put it back where it was.
+                    st.press = None;
+                    if let Some(mut m) = st.moving.take() {
+                        m.stroke.pts = std::mem::take(&mut m.orig);
+                        m.d = (0.0, 0.0);
+                        end_move(hwnd, st, m);
+                    }
+                    let _ = ReleaseCapture();
+                } else if st.sel.is_some() {
+                    st.sel = None;
+                    invalidate(hwnd, st.view);
+                    invalidate(hwnd, bar_rect(hwnd, st));
                 } else if st.current.is_none() {
                     let _ = DestroyWindow(hwnd);
                 }
@@ -1856,8 +2404,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 return LRESULT(0);
             }
-            if busy(st) {
+            if busy(st) || st.press.is_some() {
                 return LRESULT(0);
+            }
+            if st.sel.is_some() {
+                match key {
+                    VK_DELETE | VK_BACK => {
+                        delete_selected(hwnd, st);
+                        invalidate(hwnd, bar_rect(hwnd, st));
+                        return LRESULT(0);
+                    }
+                    VK_LEFT => return { nudge(hwnd, st, -1.0, 0.0); LRESULT(0) },
+                    VK_RIGHT => return { nudge(hwnd, st, 1.0, 0.0); LRESULT(0) },
+                    VK_UP => return { nudge(hwnd, st, 0.0, -1.0); LRESULT(0) },
+                    VK_DOWN => return { nudge(hwnd, st, 0.0, 1.0); LRESULT(0) },
+                    _ => {}
+                }
             }
             match key {
                 k if (VK_1.0..=VK_5.0).contains(&k.0) => press(hwnd, st, Btn::Color((k.0 - VK_1.0) as usize)),
@@ -1873,6 +2435,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             LRESULT(0)
         }
+        WM_KEYUP => {
+            st.nudging = false; // the next arrow press is a new undo step
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
         WM_TIMER => {
             match wp.0 {
                 TIMER_STATUS => {
@@ -1887,6 +2453,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_DESTROY => {
             // Closing right after a change: still put the final image on the clipboard.
+            st.press = None;
+            if let Some(m) = st.moving.take() {
+                end_move(hwnd, st, m);
+            }
             end_text(hwnd, st, true, false);
             st.zoom = None;
             if st.current.as_ref().map_or(false, |s| s.tool == Tool::Measure) {
