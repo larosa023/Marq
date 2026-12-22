@@ -15,6 +15,27 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 
 use crate::tone;
+use std::fmt::Write as _;
+
+thread_local! {
+    /// What happened on the last grab, for "Marq HDR log.txt" (diagnostics).
+    static LOG: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+fn log(line: String) {
+    LOG.with(|l| {
+        let mut l = l.borrow_mut();
+        let _ = writeln!(l, "{line}");
+    });
+}
+
+/// Save the log of the last grab next to the snips (overwritten each time).
+fn flush_log() {
+    let text = LOG.with(|l| std::mem::take(&mut *l.borrow_mut()));
+    if let Some(dir) = crate::gallery::folder() {
+        let _ = std::fs::write(dir.join("Marq HDR log.txt"), text);
+    }
+}
 
 /// Windows' default "SDR content brightness", if it can't be read.
 const DEFAULT_WHITE_NITS: f32 = 200.0;
@@ -38,16 +59,29 @@ pub fn hdr_outputs() -> Vec<HdrOutput> {
             let mut j = 0;
             while let Ok(output) = adapter.EnumOutputs(j) {
                 j += 1;
-                let Ok(o6) = output.cast::<IDXGIOutput6>() else { continue };
-                let Ok(d) = o6.GetDesc1() else { continue };
+                let Ok(o6) = output.cast::<IDXGIOutput6>() else {
+                    log(format!("adapter {i} output {j}: no IDXGIOutput6"));
+                    continue;
+                };
+                let Ok(d) = o6.GetDesc1() else {
+                    log(format!("adapter {i} output {j}: GetDesc1 failed"));
+                    continue;
+                };
                 let hdr = d.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020;
                 let upright = d.Rotation == DXGI_MODE_ROTATION_IDENTITY || d.Rotation == DXGI_MODE_ROTATION_UNSPECIFIED;
+                let name = String::from_utf16_lossy(&d.DeviceName).trim_end_matches('\0').to_string();
+                let r = d.DesktopCoordinates;
+                let white = sdr_white_nits(&d.DeviceName);
+                log(format!(
+                    "{name}: rect ({},{})-({},{}) colorspace {} rotation {} attached {} bits {} max {:.0} nits  sdr white {:?}",
+                    r.left, r.top, r.right, r.bottom, d.ColorSpace.0, d.Rotation.0, d.AttachedToDesktop.as_bool(), d.BitsPerColor, d.MaxLuminance, white
+                ));
                 if hdr && upright && d.AttachedToDesktop.as_bool() {
                     out.push(HdrOutput {
                         rect: d.DesktopCoordinates,
                         adapter: adapter.clone(),
                         output: o6,
-                        white_nits: sdr_white_nits(&d.DeviceName),
+                        white_nits: white.unwrap_or(DEFAULT_WHITE_NITS),
                     });
                 }
             }
@@ -63,16 +97,18 @@ fn same_name(a: &[u16; 32], b: &[u16; 32]) -> bool {
 }
 
 /// The "SDR content brightness" slider for this monitor, in nits.
-fn sdr_white_nits(gdi_name: &[u16; 32]) -> f32 {
+fn sdr_white_nits(gdi_name: &[u16; 32]) -> Option<f32> {
     unsafe {
         let (mut np, mut nm) = (0u32, 0u32);
         if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut np, &mut nm) != ERROR_SUCCESS {
-            return DEFAULT_WHITE_NITS;
+            log("GetDisplayConfigBufferSizes failed".into());
+            return None;
         }
         let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); np as usize];
         let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); nm as usize];
         if QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &mut np, paths.as_mut_ptr(), &mut nm, modes.as_mut_ptr(), None) != ERROR_SUCCESS {
-            return DEFAULT_WHITE_NITS;
+            log("QueryDisplayConfig failed".into());
+            return None;
         }
         for p in &paths[..(np as usize).min(paths.len())] {
             let mut src = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
@@ -94,13 +130,15 @@ fn sdr_white_nits(gdi_name: &[u16; 32]) -> f32 {
                 },
                 SDRWhiteLevel: 0,
             };
-            if DisplayConfigGetDeviceInfo(&mut level.header) == 0 && level.SDRWhiteLevel > 0 {
+            let rc = DisplayConfigGetDeviceInfo(&mut level.header);
+            if rc == 0 && level.SDRWhiteLevel > 0 {
                 // In thousandths of 80 nits.
-                return level.SDRWhiteLevel as f32 / 1000.0 * 80.0;
+                return Some(level.SDRWhiteLevel as f32 / 1000.0 * 80.0);
             }
+            log(format!("SDR white level query: rc {rc} level {}", level.SDRWhiteLevel));
         }
     }
-    DEFAULT_WHITE_NITS
+    None
 }
 
 /// A live view of one HDR monitor.
@@ -134,9 +172,16 @@ impl Capture {
                 None,
                 Some(&mut ctx),
             )
+            .map_err(|e| log(format!("D3D11CreateDevice: {e}")))
             .ok()?;
             let (dev, ctx) = (dev?, ctx?);
-            let dupl = o.output.DuplicateOutput1(&dev, 0, &[DXGI_FORMAT_R16G16B16A16_FLOAT]).ok()?;
+            let dupl = o
+                .output
+                .DuplicateOutput1(&dev, 0, &[DXGI_FORMAT_R16G16B16A16_FLOAT])
+                .map_err(|e| log(format!("DuplicateOutput1: {e}")))
+                .ok()?;
+            let dd = dupl.GetDesc();
+            log(format!("duplication: format {} rotation {} {}x{}", dd.ModeDesc.Format.0, dd.Rotation.0, dd.ModeDesc.Width, dd.ModeDesc.Height));
             Some(Capture {
                 rect: o.rect,
                 dev,
@@ -161,7 +206,13 @@ impl Capture {
             match self.dupl.AcquireNextFrame(wait_ms, &mut info, &mut res) {
                 Ok(()) => {}
                 Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => return self.have_frame,
-                Err(_) => return false,
+                Err(e) => {
+                    log(format!("AcquireNextFrame: {e}"));
+                    return false;
+                }
+            }
+            if !self.have_frame {
+                log(format!("first frame: present time {} accumulated {}", info.LastPresentTime, info.AccumulatedFrames));
             }
             let copied = self.copy_frame(res);
             let _ = self.dupl.ReleaseFrame();
@@ -186,7 +237,9 @@ impl Capture {
                 d.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
                 d.MiscFlags = 0;
                 let mut staging = None;
+                log(format!("texture: format {} {}x{}", d.Format.0, d.Width, d.Height));
                 if self.dev.CreateTexture2D(&d, None, Some(&mut staging)).is_err() {
+                    log("CreateTexture2D (staging) failed".into());
                     return false;
                 }
                 self.staging = staging;
@@ -229,8 +282,15 @@ impl Capture {
                 for y in 0..th {
                     peak = peak.max(tone::peak_bits(line(y)));
                 }
+                let mid = line(th / 2);
+                let px = |x: usize| (0..3).map(|k| format!("{:.3}", tone::half_to_f32(mid[x * 4 + k]))).collect::<Vec<_>>().join(" ");
+                log(format!(
+                    "peak {:.3} (= {:.0} nits)  white {:.0} nits  samples mid-row: [{}] [{}] [{}]",
+                    tone::half_to_f32(peak), tone::half_to_f32(peak) * 80.0, self.white_nits, px(tw / 4), px(tw / 2), px(tw * 3 / 4)
+                ));
                 if peak == 0 {
                     // An all-black frame: the image isn't really there yet.
+                    log("all-black frame".into());
                     self.ctx.Unmap(staging, 0);
                     return None;
                 }
@@ -253,19 +313,39 @@ impl Capture {
 /// `px`: the grab, `w`×`h`, whose top-left is `origin` in screen coordinates.
 pub fn fix_desktop(px: &mut [u32], w: i32, h: i32, origin: (i32, i32)) {
     let whole = RECT { left: origin.0, top: origin.1, right: origin.0 + w, bottom: origin.1 + h };
-    for o in hdr_outputs() {
+    let t0 = std::time::Instant::now();
+    let outputs = hdr_outputs();
+    log(format!("{} HDR monitor(s)", outputs.len()));
+    for o in outputs {
         let Some(mut cap) = Capture::new(&o) else { continue };
         // The first image comes straight away; allow a little time just in case.
         if !(0..3).any(|_| cap.refresh(100)) {
+            log("no frame".into());
             continue;
+        }
+        {
+            // What BitBlt got at the same spots the HDR samples come from, to compare.
+            let (mw, mh) = (o.rect.right - o.rect.left, o.rect.bottom - o.rect.top);
+            let at = |fx: i32| {
+                let (x, y) = (o.rect.left + mw * fx / 4 - origin.0, o.rect.top + mh / 2 - origin.1);
+                px.get((y * w + x) as usize).map_or("-".to_string(), |p| format!("#{:06X}", p & 0xFF_FFFF))
+            };
+            log(format!("BitBlt samples: {} {} {}", at(1), at(2), at(3)));
         }
         // Where this monitor sits in the grab (the same clipping `read` does).
         let (dx, dy) = ((o.rect.left.max(whole.left) - origin.0) as usize, (o.rect.top.max(whole.top) - origin.1) as usize);
-        let _ = cap.read(whole, |y, r| {
+        let done = cap.read(whole, |y, r| {
             let start = (dy + y) * w as usize + dx;
             if let Some(dst) = px.get_mut(start..start + r.len()) {
                 dst.copy_from_slice(r);
             }
         });
+            log(format!("HDR result samples: {}", [1usize, 2, 3].iter().map(|f| {
+                let (x, y) = (o.rect.left + (o.rect.right - o.rect.left) * *f as i32 / 4 - origin.0, o.rect.top + (o.rect.bottom - o.rect.top) / 2 - origin.1);
+                px.get((y * w + x) as usize).map_or("-".to_string(), |p| format!("#{:06X}", p & 0xFF_FFFF))
+            }).collect::<Vec<_>>().join(" ")));
+        log(format!("HDR read: {}", if done.is_some() { "used" } else { "failed, kept BitBlt" }));
     }
+    log(format!("took {} ms", t0.elapsed().as_millis()));
+    flush_log();
 }
