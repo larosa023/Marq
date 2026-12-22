@@ -58,6 +58,8 @@ Colors **1–5**, thickness **[** and **]** (or the dot button), Undo **Ctrl+Z**
 
 **Edit any picture:** right-click an image in File Explorer and choose **Edit with Marq** (on Windows 11 it's under *Show more options*). Your markup is copied to the clipboard and saved next to the original as *name (Marq).png*; the original is never changed. Turn the menu entry off in Settings if you don't want it.
 
+**HDR screens:** with HDR turned on in Windows, Marq reads HDR monitors in HDR and converts them to normal brightness, using your *SDR content brightness* setting. Snips look the way the screen does instead of washed-out white, and bright HDR highlights (games, video) roll off smoothly instead of clipping.
+
 **Zoom in for detail work:** hold **Ctrl** and turn the scroll wheel; it zooms toward the pointer (up to 16× so single pixels are easy to hit). While zoomed, the wheel scrolls up and down, **Shift**+wheel scrolls sideways, and dragging with the **middle button** moves around. **Ctrl+0** fits the whole image again (**Ctrl+=** / **Ctrl+−** zoom from the keyboard). Pen, arrows and text keep the same thickness whatever the zoom, so marks stay consistent.
 
 ## Updates

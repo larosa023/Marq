@@ -158,6 +158,7 @@ pub fn start(r: RECT) {
         // rows each step adds.
         let _ = SetCursorPos(cx, r.top + rect_h(&r) / 4);
         crate::hotkey::set_escape(bar, WM_APP_ESC);
+        start_hdr_grab(r);
         // First frame on the first tick, once the snip overlay has left the screen.
         SetTimer(Some(bar), TIMER_TICK, TICK_MS, None);
     }
@@ -166,9 +167,40 @@ pub fn start(r: RECT) {
 thread_local! {
     /// Reused between ticks (same size every time) instead of a new bitmap per grab.
     static GRAB_BUF: RefCell<Option<Dib>> = const { RefCell::new(None) };
+    /// The area is on a monitor in HDR mode: read it from there instead (see hdr.rs).
+    static HDR_GRAB: RefCell<Option<crate::hdr::Capture>> = const { RefCell::new(None) };
+}
+
+/// If the whole area is on one HDR monitor, set up reading it in HDR.
+fn start_hdr_grab(r: RECT) {
+    let cap = crate::hdr::hdr_outputs().iter().find(|o| {
+        r.left >= o.rect.left && r.top >= o.rect.top && r.right <= o.rect.right && r.bottom <= o.rect.bottom
+    }).and_then(crate::hdr::Capture::new);
+    if let Some(mut cap) = cap {
+        cap.fixed_lut = true; // the same brightness mapping for every frame, so they line up
+        HDR_GRAB.with(|g| *g.borrow_mut() = Some(cap));
+    }
+}
+
+fn grab_hdr(r: RECT) -> Option<Vec<u32>> {
+    HDR_GRAB.with(|g| {
+        let mut g = g.borrow_mut();
+        let cap = g.as_mut()?;
+        if !cap.refresh(0) && !(0..3).any(|_| cap.refresh(100)) {
+            *g = None; // lost (display change): back to BitBlt
+            return None;
+        }
+        let w = rect_w(&r) as usize;
+        let mut px = vec![0u32; w * rect_h(&r) as usize];
+        cap.read(r, |y, row| px[y * w..y * w + row.len()].copy_from_slice(row))?;
+        Some(px)
+    })
 }
 
 fn grab(r: RECT) -> Option<Vec<u32>> {
+    if let Some(px) = grab_hdr(r) {
+        return Some(px);
+    }
     let (w, h) = (rect_w(&r), rect_h(&r));
     GRAB_BUF.with(|b| {
         let mut b = b.borrow_mut();
@@ -236,6 +268,7 @@ fn close() -> Option<Session> {
     let s = SESSION.with(|s| s.borrow_mut().take())?;
     crate::hotkey::clear_escape();
     GRAB_BUF.with(|b| b.borrow_mut().take());
+    HDR_GRAB.with(|g| g.borrow_mut().take());
     unsafe {
         let _ = KillTimer(Some(s.bar), TIMER_TICK);
         let _ = DestroyWindow(s.bar);
@@ -262,6 +295,7 @@ pub fn finish() {
     }
     let img = Image { w: w as i32, h: rows as i32, px };
     GRAB_BUF.with(|b| b.borrow_mut().take());
+    HDR_GRAB.with(|g| g.borrow_mut().take());
     crate::on_snip(img, near);
     trim_memory();
 }

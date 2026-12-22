@@ -26,6 +26,9 @@ pub fn capture_screen() -> Option<Frozen> {
         let _ = BitBlt(dib.dc, 0, 0, w, h, Some(screen), x, y, SRCCOPY); // no CAPTUREBLT: it makes the cursor flicker, and DWM already composes layered windows
         ReleaseDC(None, screen);
         let _ = GdiFlush();
+        // Monitors in HDR mode come out blown-out white from BitBlt: repaint those
+        // from their real HDR image, tone-mapped.
+        crate::hdr::fix_desktop(dib.pixels_mut(), w, h, (x, y));
         // The alpha byte is left as the screen gave it: only the snipped part needs it
         // set, and `crop` does that, instead of a pass over every monitor's pixels.
         Some(Frozen { dib, origin: (x, y) })

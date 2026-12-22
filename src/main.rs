@@ -10,6 +10,7 @@ mod capture;
 mod editor;
 mod gallery;
 mod gfx;
+mod hdr;
 mod hotkey;
 mod measure;
 mod ocr;
@@ -19,6 +20,7 @@ mod settings;
 mod settings_ui;
 mod stitch;
 mod toast;
+mod tone;
 mod updater;
 mod util;
 
