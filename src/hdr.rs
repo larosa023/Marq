@@ -211,6 +211,12 @@ impl Capture {
                     return false;
                 }
             }
+            if info.LastPresentTime == 0 {
+                // Nothing new on screen (only the pointer moved). Right after setting up,
+                // Windows also hands over a blank frame like this before the real one.
+                let _ = self.dupl.ReleaseFrame();
+                return self.have_frame;
+            }
             if !self.have_frame {
                 log(format!("first frame: present time {} accumulated {}", info.LastPresentTime, info.AccumulatedFrames));
             }
@@ -221,6 +227,21 @@ impl Capture {
             }
             self.have_frame
         }
+    }
+
+    /// Wait (up to ~0.6 s) for the first real desktop image. Windows only sends one
+    /// when the screen is redrawn, so if nothing is moving, prompt a redraw.
+    pub fn first_frame(&mut self) -> bool {
+        for i in 0..12 {
+            if self.refresh(50) {
+                return true;
+            }
+            if i == 1 || i == 6 {
+                nudge_compositor(self.rect);
+            }
+        }
+        log("no real frame arrived".into());
+        false
     }
 
     unsafe fn copy_frame(&mut self, res: Option<IDXGIResource>) -> bool {
@@ -309,6 +330,36 @@ impl Capture {
     }
 }
 
+/// Make the compositor draw a fresh frame on this monitor: flash an invisible
+/// (alpha 1/255, click-through) 1×1 window in its corner.
+fn nudge_compositor(r: RECT) {
+    use windows::Win32::Graphics::Dwm::DwmFlush;
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    let class = crate::util::WStr::new("STATIC");
+    unsafe {
+        let Ok(w) = CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+            class.p(),
+            None,
+            WS_POPUP,
+            r.left,
+            r.top,
+            1,
+            1,
+            None,
+            None,
+            Some(crate::util::hinstance()),
+            None,
+        ) else {
+            return;
+        };
+        let _ = SetLayeredWindowAttributes(w, COLORREF(0), 1, LWA_ALPHA);
+        let _ = ShowWindow(w, SW_SHOWNOACTIVATE);
+        let _ = DwmFlush();
+        let _ = DestroyWindow(w);
+    }
+}
+
 /// Paint every HDR monitor's real image over a BitBlt grab of the desktop.
 /// `px`: the grab, `w`×`h`, whose top-left is `origin` in screen coordinates.
 pub fn fix_desktop(px: &mut [u32], w: i32, h: i32, origin: (i32, i32)) {
@@ -318,9 +369,7 @@ pub fn fix_desktop(px: &mut [u32], w: i32, h: i32, origin: (i32, i32)) {
     log(format!("{} HDR monitor(s)", outputs.len()));
     for o in outputs {
         let Some(mut cap) = Capture::new(&o) else { continue };
-        // The first image comes straight away; allow a little time just in case.
-        if !(0..3).any(|_| cap.refresh(100)) {
-            log("no frame".into());
+        if !cap.first_frame() {
             continue;
         }
         {

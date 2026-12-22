@@ -177,6 +177,9 @@ fn start_hdr_grab(r: RECT) {
         r.left >= o.rect.left && r.top >= o.rect.top && r.right <= o.rect.right && r.bottom <= o.rect.bottom
     }).and_then(crate::hdr::Capture::new);
     if let Some(mut cap) = cap {
+        if !cap.first_frame() {
+            return; // no HDR image to be had: BitBlt throughout, so frames match
+        }
         cap.fixed_lut = true; // the same brightness mapping for every frame, so they line up
         HDR_GRAB.with(|g| *g.borrow_mut() = Some(cap));
     }
