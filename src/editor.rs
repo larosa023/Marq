@@ -59,6 +59,7 @@ enum Tool {
     Text,
     Number,
     Measure,
+    Area,
     Zoom,
     Blur,
     Redact,
@@ -66,7 +67,7 @@ enum Tool {
 }
 
 /// Toolbar order, name, and shortcut key.
-const TOOLS: [(Tool, &str, char); 14] = [
+const TOOLS: [(Tool, &str, char); 15] = [
     (Tool::Select, "Select & move", 'S'),
     (Tool::Pen, "Pen", 'P'),
     (Tool::Highlighter, "Marker", 'H'),
@@ -77,6 +78,7 @@ const TOOLS: [(Tool, &str, char); 14] = [
     (Tool::Text, "Text", 'T'),
     (Tool::Number, "Number", 'N'),
     (Tool::Measure, "Measure", 'M'),
+    (Tool::Area, "Area (square footage)", 'Q'),
     (Tool::Zoom, "Zoom", 'Z'),
     (Tool::Blur, "Blur", 'B'),
     (Tool::Redact, "Redact", 'X'),
@@ -105,6 +107,7 @@ enum Btn {
     Size,
     Undo,
     Copy,
+    Pin,
 }
 
 #[derive(Clone)]
@@ -122,6 +125,7 @@ impl Stroke {
         match self.tool {
             Tool::Arrow | Tool::Curve => self.width * 4.0 + 2.0,
             Tool::Measure => self.width * 8.0 + 30.0, // end ticks + label
+            Tool::Area => self.width * 8.0 + 30.0,
             Tool::Blur | Tool::Redact | Tool::Crop | Tool::Zoom => 3.0,
             _ => self.width / 2.0 + 2.0,
         }
@@ -212,6 +216,8 @@ struct Editor {
     sel: Option<(usize, Part)>, // selected mark (Select tool)
     press: Option<(i32, i32, usize, Part, bool)>, // mouse down on a mark: where, which, was it already selected
     moving: Option<Moving>,
+    poly: Option<Stroke>,          // an area being outlined, corner by corner
+    poly_hover: Option<(f32, f32)>, // where the next corner would go
     nudging: bool,          // arrow keys held: one undo step for the slide
     current: Option<Stroke>,
     current_dirty: RECT,    // screen-space bounds the current stroke has painted
@@ -292,6 +298,8 @@ pub fn open(img: Image, saved: Option<std::path::PathBuf>) {
         sel: None,
         press: None,
         moving: None,
+        poly: None,
+        poly_hover: None,
         nudging: false,
         current: None,
         current_dirty: RECT::default(),
@@ -366,7 +374,7 @@ fn base_width(tool: Tool) -> f32 {
         Tool::Pen | Tool::Rect | Tool::Ellipse => 4.0,
         Tool::Highlighter => 22.0,
         Tool::Arrow | Tool::Curve => 5.0,
-        Tool::Measure => 2.5,
+        Tool::Measure | Tool::Area => 2.5,
         Tool::Number => 13.0, // badge radius
         Tool::Text => TEXT_PX[1] as f32,
         Tool::Zoom => 3.0,
@@ -514,6 +522,7 @@ fn render(dc: HDC, s: &Stroke, m: Map) {
             gdi_text(dc, &s.text, r, px, 700, ink_on(s.color), DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOCLIP);
         }
         Tool::Measure => render_measure(dc, s, m),
+        Tool::Area => render_area(dc, s, m),
         Tool::Redact => {
             // Solid black out to whole pixels: no soft edge with anything showing through.
             let (x0, y0, x1, y1) = s.bounds();
@@ -557,6 +566,67 @@ fn render_measure(dc: HDC, s: &Stroke, m: Map) {
     }
     let r = rect(lx as i32, ly as i32, (lx + pw).ceil() as i32, (ly + ph).ceil() as i32);
     gdi_text(dc, &s.text, r, px, 600, argb(255, 245, 245, 250), DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOCLIP);
+}
+
+/// Where an area's label goes: the polygon's centroid (its vertex average if flat).
+fn centroid(pts: &[(f32, f32)]) -> (f32, f32) {
+    let n = pts.len().max(1) as f32;
+    let avg = (pts.iter().map(|p| p.0).sum::<f32>() / n, pts.iter().map(|p| p.1).sum::<f32>() / n);
+    let (mut a2, mut cx, mut cy) = (0.0f32, 0.0f32, 0.0f32);
+    for i in 0..pts.len() {
+        let (p, q) = (pts[i], pts[(i + 1) % pts.len()]);
+        let cross = p.0 * q.1 - q.0 * p.1;
+        a2 += cross;
+        cx += (p.0 + q.0) * cross;
+        cy += (p.1 + q.1) * cross;
+    }
+    if a2.abs() < 1e-3 {
+        avg
+    } else {
+        (cx / (3.0 * a2), cy / (3.0 * a2))
+    }
+}
+
+/// An area takeoff: tinted shape, outline, and its square footage in the middle.
+fn render_area(dc: HDC, s: &Stroke, m: Map) {
+    let pts: Vec<(f32, f32)> = s.pts.iter().map(|&p| m.p(p)).collect();
+    let w = (s.width * m.k).max(1.0);
+    if let Some(g) = Graphics::from_hdc(dc) {
+        if pts.len() >= 3 {
+            g.fill_polygon(&pts, (s.color & 0x00FF_FFFF) | 0x3C00_0000);
+            g.stroke_polygon(&pts, w, s.color);
+        } else {
+            g.polyline(&pts, w, s.color, false);
+        }
+    }
+    if s.text.is_empty() || pts.len() < 3 {
+        return;
+    }
+    let px = (w * 5.2).max(11.0);
+    let (tw, th) = text_size(dc, &s.text, px, 600);
+    let (mx, my) = centroid(&pts);
+    let (pw, ph) = (tw as f32 + px * 0.9, th as f32 + px * 0.35);
+    let (lx, ly) = (mx - pw / 2.0, my - ph / 2.0);
+    if let Some(g) = Graphics::from_hdc(dc) {
+        g.fill_round_rect(lx, ly, pw, ph, ph / 2.0, argb(235, 24, 24, 28));
+        g.stroke_round_rect(lx, ly, pw, ph, ph / 2.0, (w * 0.5).max(1.0), s.color);
+    }
+    let r = rect(lx as i32, ly as i32, (lx + pw).ceil() as i32, (ly + ph).ceil() as i32);
+    gdi_text(dc, &s.text, r, px, 600, argb(255, 245, 245, 250), DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOCLIP);
+}
+
+/// Is `p` inside the polygon (even-odd rule)?
+fn in_polygon(p: (f32, f32), pts: &[(f32, f32)]) -> bool {
+    let mut inside = false;
+    let mut j = pts.len().wrapping_sub(1);
+    for i in 0..pts.len() {
+        let (a, b) = (pts[i], pts[j]);
+        if (a.1 > p.1) != (b.1 > p.1) && p.0 < (b.0 - a.0) * (p.1 - a.1) / (b.1 - a.1) + a.0 {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
 }
 
 /// Apply a finished stroke to an image buffer.
@@ -709,7 +779,10 @@ fn build_buttons(font: HFONT, dpi: u32) -> (Vec<(Btn, RECT)>, i32) {
     x += undo_w + gap;
     let copy_w = text_w(font, "Copy").max(text_w(font, "Copied \u{2713}")) + pad * 2;
     v.push((Btn::Copy, rect(x, y, x + copy_w, y + bh)));
-    x += copy_w + sc(10, dpi);
+    x += copy_w + gap;
+    let pin_w = text_w(font, "Pin") + pad * 2;
+    v.push((Btn::Pin, rect(x, y, x + pin_w, y + bh)));
+    x += pin_w + sc(10, dpi);
     (v, x)
 }
 
@@ -773,6 +846,12 @@ fn draw_icon(g: &Graphics, t: Tool, cx: f32, cy: f32, dpi: u32, c: u32) {
                 g.line(cx + u(*x), cy - u(4.0), cx + u(*x), cy - u(4.0 - len), u(1.3), c);
             }
         }
+        Tool::Area => {
+            let p = |x: f32, y: f32| (cx + u(x), cy + u(y));
+            let shape = [p(-7.5, -5.5), p(3.0, -7.0), p(7.5, 1.0), p(1.0, 7.0), p(-6.5, 5.0)];
+            g.fill_polygon(&shape, (c & 0x00FF_FFFF) | 0x5000_0000);
+            g.stroke_polygon(&shape, lw, c);
+        }
         Tool::Zoom => {
             g.stroke_ellipse(cx - u(1.5), cy - u(1.5), u(5.5), lw, c);
             g.line(cx + u(2.6), cy + u(2.6), cx + u(7.0), cy + u(7.0), u(2.4), c);
@@ -823,6 +902,7 @@ fn hint_text(st: &Editor) -> String {
             Btn::Size => format!("Thickness: {} ([ and ])", ["thin", "medium", "thick"][st.size]),
             Btn::Undo => "Undo (Ctrl+Z)".into(),
             Btn::Copy => "Copy again (Ctrl+C)".into(),
+            Btn::Pin => "Pin to screen: keep it floating on top (Ctrl+T)".into(),
         };
     }
     if st.zoom.is_some() {
@@ -849,6 +929,11 @@ fn hint_text(st: &Editor) -> String {
             "Draw along a known length to set the scale".into()
         }
         Tool::Measure => "Shift = straight \u{00B7} click Measure again to reset the scale".into(),
+        Tool::Area if st.poly.is_some() => {
+            "Click the first corner (or press Enter) to finish \u{00B7} Backspace removes a corner \u{00B7} Esc cancels".into()
+        }
+        Tool::Area if st.cal.is_none() => "Click each corner \u{00B7} set a scale with Measure first to get square feet".into(),
+        Tool::Area => "Click each corner of the room, slab or area".into(),
         Tool::Zoom => "Drag around a small detail to magnify it".into(),
         Tool::Blur => "Drag over anything private".into(),
         Tool::Redact => "Drag to black out prices, names, anything private".into(),
@@ -1025,6 +1110,15 @@ fn save_now(st: &mut Editor) {
     }
 }
 
+/// Float the picture (with its markup) on top of everything.
+fn pin_now(st: &Editor) {
+    unsafe {
+        let _ = GdiFlush();
+    }
+    let (w, h) = (st.committed.w, st.committed.h);
+    crate::pin::pin(&Image { w, h, px: st.committed.pixels_mut().iter().map(|p| p | 0xFF00_0000).collect() });
+}
+
 fn copy_now(hwnd: HWND, st: &mut Editor) {
     st.copy_pending = false;
     unsafe {
@@ -1112,7 +1206,86 @@ fn commit(hwnd: HWND, st: &mut Editor, s: Stroke) {
 }
 
 fn busy(st: &Editor) -> bool {
-    st.current.is_some() || st.entry.is_some() || st.zoom.is_some() || st.moving.is_some()
+    st.current.is_some() || st.entry.is_some() || st.zoom.is_some() || st.moving.is_some() || st.poly.is_some()
+}
+
+// ---------------------------------------------------------------------------
+// Area: click round a room or slab; it fills in and shows its square footage
+// (and perimeter) at the scale set with Measure.
+// ---------------------------------------------------------------------------
+
+fn area_label_for(st: &Editor, pts: &[(f32, f32)]) -> String {
+    let cal = if st.recalibrate { None } else { st.cal };
+    measure::area_label(measure::polygon_area(pts), measure::polygon_perimeter(pts), cal)
+}
+
+fn area_click(hwnd: HWND, st: &mut Editor, x: i32, y: i32) {
+    let p = clamp_to_image(st, to_image_space(st, x, y));
+    let m = view_map(st);
+    let close_px = scf(9.0, st.dpi);
+    let near = |a: (f32, f32), b: (f32, f32)| dist(m.p(a), m.p(b)) <= close_px;
+    match st.poly.as_mut() {
+        None => {
+            let (color, width) = (COLORS[st.color], stroke_width(st, Tool::Area));
+            st.poly = Some(Stroke { tool: Tool::Area, color, width, pts: vec![p], text: String::new() });
+        }
+        Some(poly) => {
+            let n = poly.pts.len();
+            // Back on the first corner, or a double-click: done.
+            if n >= 3 && (near(p, poly.pts[0]) || near(p, poly.pts[n - 1])) {
+                finish_area(hwnd, st);
+                return;
+            }
+            if near(p, poly.pts[n - 1]) {
+                return;
+            }
+            poly.pts.push(p);
+        }
+    }
+    invalidate(hwnd, st.view);
+    invalidate(hwnd, bar_rect(hwnd, st));
+}
+
+fn finish_area(hwnd: HWND, st: &mut Editor) {
+    st.poly_hover = None;
+    let Some(mut s) = st.poly.take() else { return };
+    invalidate(hwnd, st.view);
+    invalidate(hwnd, bar_rect(hwnd, st));
+    if s.pts.len() < 3 || measure::polygon_area(&s.pts) < 1.0 {
+        return;
+    }
+    s.text = area_label_for(st, &s.pts);
+    commit(hwnd, st, s);
+}
+
+fn cancel_area(hwnd: HWND, st: &mut Editor) {
+    st.poly = None;
+    st.poly_hover = None;
+    invalidate(hwnd, st.view);
+    invalidate(hwnd, bar_rect(hwnd, st));
+}
+
+/// The area in progress, with a live reading as the pointer moves.
+fn draw_area_preview(dc: HDC, st: &Editor) {
+    let Some(poly) = &st.poly else { return };
+    let mut s = poly.clone();
+    if let Some(h) = st.poly_hover {
+        s.pts.push(h);
+    }
+    if s.pts.len() >= 3 {
+        s.text = area_label_for(st, &s.pts);
+    }
+    let m = view_map(st);
+    render_area(dc, &s, m);
+    let Some(g) = Graphics::from_hdc(dc) else { return };
+    let r = scf(3.5, st.dpi);
+    for (i, &p) in poly.pts.iter().enumerate() {
+        let q = m.p(p);
+        let closing = i == 0 && poly.pts.len() >= 3 && st.poly_hover.is_some_and(|h| dist(m.p(h), q) <= scf(9.0, st.dpi));
+        let rr = if closing { r * 2.0 } else { r };
+        g.fill_ellipse(q.0, q.1, rr, argb(255, 255, 255, 255));
+        g.stroke_ellipse(q.0, q.1, rr, scf(1.5, st.dpi), poly.color);
+    }
 }
 
 fn undo(hwnd: HWND, st: &mut Editor) {
@@ -1244,6 +1417,7 @@ fn item_bounds(st: &Editor, s: &Stroke, part: Part) -> Box4 {
             measure_pill(st, s).map_or(line, |p| box_union(line, p))
         }
         Tool::Blur | Tool::Redact => bbox(&s.pts, 0.0),
+        Tool::Area => bbox(&s.pts, s.width),
         Tool::Arrow | Tool::Curve => bbox(&s.pts, s.width * 2.5),
         _ => bbox(&s.pts, s.width / 2.0),
     }
@@ -1259,6 +1433,13 @@ fn hit(st: &Editor, s: &Stroke, p: (f32, f32), slop: f32, inside: bool) -> Optio
         Tool::Measure => near(
             poly_dist(p, &s.pts) <= s.width / 2.0 + slop || measure_pill(st, s).is_some_and(|b| in_box(p, b, slop)),
         ),
+        Tool::Area => {
+            let mut ring = s.pts.clone();
+            if let Some(&first) = s.pts.first() {
+                ring.push(first);
+            }
+            near(poly_dist(p, &ring) <= s.width / 2.0 + slop || in_polygon(p, &s.pts))
+        }
         Tool::Rect => {
             let b = s.bounds();
             if inside {
@@ -1546,6 +1727,9 @@ fn press(hwnd: HWND, st: &mut Editor, b: Btn) {
             if t == Tool::Measure && st.tool == Tool::Measure && st.cal.is_some() {
                 st.recalibrate = true;
             }
+            if t != Tool::Area && st.poly.is_some() {
+                finish_area(hwnd, st);
+            }
             st.tool = t;
             if t != Tool::Select && st.sel.take().is_some() {
                 invalidate(hwnd, st.view);
@@ -1560,6 +1744,7 @@ fn press(hwnd: HWND, st: &mut Editor, b: Btn) {
         Btn::Size => st.size = (st.size + 1) % 3,
         Btn::Undo => undo(hwnd, st),
         Btn::Copy => copy_now(hwnd, st),
+        Btn::Pin => pin_now(st),
     }
     let r = bar_rect(hwnd, st);
     invalidate(hwnd, r);
@@ -1685,7 +1870,7 @@ fn paint(hwnd: HWND, st: &mut Editor) {
                             let c = if active { argb(255, 255, 255, 255) } else { argb(255, 205, 205, 215) };
                             draw_icon(&g, *t, cxp, cyp, dpi, c);
                         }
-                        Btn::Undo | Btn::Copy => {
+                        Btn::Undo | Btn::Copy | Btn::Pin => {
                             if hot {
                                 g.fill_round_rect(x, y, w, h, h / 2.0, argb(36, 255, 255, 255));
                             }
@@ -1698,6 +1883,7 @@ fn paint(hwnd: HWND, st: &mut Editor) {
                     Btn::Undo => ("Undo", argb(255, 205, 205, 215)),
                     Btn::Copy if st.copied => ("Copied \u{2713}", argb(255, 0x34, 0xC7, 0x59)),
                     Btn::Copy => ("Copy", argb(255, 205, 205, 215)),
+                    Btn::Pin => ("Pin", argb(255, 205, 205, 215)),
                     _ => continue,
                 };
                 draw_text(back.dc, text, *r, st.font, c, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -1757,6 +1943,7 @@ fn paint(hwnd: HWND, st: &mut Editor) {
             if let Some(m) = &st.moving {
                 draw_moving(back.dc, st, &m.stroke);
             }
+            draw_area_preview(back.dc, st);
             draw_selection(back.dc, st);
             let _ = RestoreDC(back.dc, saved);
         }
@@ -2144,6 +2331,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if pt_in(&st.view, x, y) && st.current.is_none() && st.moving.is_none() {
                 st.note = None;
                 match st.tool {
+                    Tool::Area => {
+                        area_click(hwnd, st, x, y);
+                        return LRESULT(0);
+                    }
                     Tool::Select => {
                         match hit_test(st, to_image_space(st, x, y)) {
                             Some((i, part)) => {
@@ -2217,6 +2408,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if let Some(z) = st.zoom.as_mut() {
                     z.at = p;
                 }
+                invalidate(hwnd, st.view);
+                return LRESULT(0);
+            }
+            if st.poly.is_some() {
+                st.poly_hover = Some(clamp_to_image(st, to_image_space(st, x, y)));
                 invalidate(hwnd, st.view);
                 return LRESULT(0);
             }
@@ -2371,6 +2567,25 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_KEYDOWN => {
             let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
             let key = VIRTUAL_KEY(wp.0 as u16);
+            if st.poly.is_some() {
+                match key {
+                    VK_ESCAPE => cancel_area(hwnd, st),
+                    VK_RETURN => finish_area(hwnd, st),
+                    VK_BACK | VK_DELETE => {
+                        let empty = st.poly.as_mut().is_some_and(|p| {
+                            p.pts.pop();
+                            p.pts.is_empty()
+                        });
+                        if empty {
+                            cancel_area(hwnd, st);
+                        } else {
+                            invalidate(hwnd, st.view);
+                        }
+                    }
+                    _ => {}
+                }
+                return LRESULT(0);
+            }
             if key == VK_ESCAPE {
                 if st.zoom.is_some() {
                     cancel_zoom(hwnd, st);
@@ -2397,6 +2612,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 match key {
                     VK_Z => undo(hwnd, st),
                     VK_C => copy_now(hwnd, st),
+                    VK_T => pin_now(st),
                     VK_0 | VK_NUMPAD0 => zoom_at(hwnd, st, 0.0, mid.0, mid.1),
                     VK_OEM_PLUS | VK_ADD => zoom_at(hwnd, st, 1.25, mid.0, mid.1),
                     VK_OEM_MINUS | VK_SUBTRACT => zoom_at(hwnd, st, 0.8, mid.0, mid.1),
@@ -2457,6 +2673,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if let Some(m) = st.moving.take() {
                 end_move(hwnd, st, m);
             }
+            finish_area(hwnd, st);
             end_text(hwnd, st, true, false);
             st.zoom = None;
             if st.current.as_ref().map_or(false, |s| s.tool == Tool::Measure) {

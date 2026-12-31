@@ -7,6 +7,7 @@
 #![deny(unreachable_patterns, unused_variables)]
 
 mod capture;
+mod countdown;
 mod editor;
 mod gallery;
 mod gfx;
@@ -15,6 +16,7 @@ mod hotkey;
 mod measure;
 mod ocr;
 mod overlay;
+mod pin;
 mod scroll;
 mod settings;
 mod settings_ui;
@@ -78,6 +80,11 @@ const ID_UPDATE: usize = 111;
 const ID_OPEN_RELEASES: usize = 112;
 const ID_OPEN_FOLDER: usize = 113;
 const ID_QUIT: usize = 120;
+const ID_DELAY_3: usize = 130;
+const ID_DELAY_10: usize = 131;
+/// "Recent snips" entries: ID_RECENT + index.
+const ID_RECENT: usize = 200;
+const RECENT_COUNT: usize = 8;
 
 static HOST: AtomicIsize = AtomicIsize::new(0);
 
@@ -203,6 +210,8 @@ fn main() {
         toast::register();
         editor::register();
         settings_ui::register();
+        pin::register();
+        countdown::register();
         register_class(&WStr::new(HOST_CLASS), Some(host_proc), IDC_ARROW, WNDCLASS_STYLES(0));
 
         let cls = WStr::new(HOST_CLASS);
@@ -402,6 +411,47 @@ fn start_install(hwnd: HWND) {
     }
 }
 
+/// Open the snip overlay now (used after a countdown).
+pub fn snip_now(mode: Mode) {
+    snip_soon(host(), mode, 30);
+}
+
+/// The newest snips in the Screenshots folder, newest first.
+fn recent_snips() -> Vec<std::path::PathBuf> {
+    let Some(dir) = gallery::folder() else { return Vec::new() };
+    let Ok(entries) = std::fs::read_dir(&dir) else { return Vec::new() };
+    let mut files: Vec<(std::time::SystemTime, std::path::PathBuf)> = entries
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x.eq_ignore_ascii_case("png")))
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    files.sort_by(|a, b| b.0.cmp(&a.0));
+    files.into_iter().take(RECENT_COUNT).map(|(_, p)| p).collect()
+}
+
+/// "Screenshot 2026-12-31 031500.png" -> "Dec 31, 3:15 AM" (else the file name).
+fn recent_label(path: &std::path::Path) -> String {
+    let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let parse = || -> Option<String> {
+        let rest = stem.strip_prefix("Screenshot ")?;
+        let (date, time) = rest.split_once(' ')?;
+        let mut d = date.split('-');
+        let (_y, m, day) = (d.next()?, d.next()?.parse::<usize>().ok()?, d.next()?.parse::<u32>().ok()?);
+        let t = time.get(..4)?;
+        let (h, min) = (t[..2].parse::<u32>().ok()?, &t[2..4]);
+        let month = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"].get(m.checked_sub(1)?)?;
+        let (h12, ap) = match h {
+            0 => (12, "AM"),
+            1..=11 => (h, "AM"),
+            12 => (12, "PM"),
+            _ => (h - 12, "PM"),
+        };
+        let extra = time.get(6..).map(str::trim).filter(|s| !s.is_empty()).map(|s| format!(" {s}")).unwrap_or_default();
+        Some(format!("{month} {day}, {h12}:{min} {ap}{extra}"))
+    };
+    parse().unwrap_or(stem)
+}
+
 fn show_menu(hwnd: HWND, anchor: (i32, i32)) {
     unsafe {
         let Ok(menu) = CreatePopupMenu() else { return };
@@ -420,6 +470,18 @@ fn show_menu(hwnd: HWND, anchor: (i32, i32)) {
         add(ID_REGION, &format!("Snip region\t{first_key}"), MF_STRING);
         add(ID_WINDOW, "Snip window", MF_STRING);
         add(ID_SCREEN, "Snip full screen", MF_STRING);
+        add(ID_DELAY_3, "Snip in 3 seconds", MF_STRING);
+        add(ID_DELAY_10, "Snip in 10 seconds", MF_STRING);
+        let recent = recent_snips();
+        if let Ok(sub) = CreatePopupMenu() {
+            for (i, p) in recent.iter().enumerate() {
+                let t = WStr::new(&recent_label(p));
+                let _ = AppendMenuW(sub, MF_STRING, ID_RECENT + i, t.p());
+            }
+            let t = WStr::new("Recent snips");
+            let flags = if recent.is_empty() { MF_POPUP | MF_GRAYED } else { MF_POPUP };
+            let _ = AppendMenuW(menu, flags, sub.0 as usize, t.p());
+        }
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         add(ID_SETTINGS, "Settings\u{2026}", MF_STRING);
         match (&update, updating) {
@@ -453,6 +515,16 @@ fn show_menu(hwnd: HWND, anchor: (i32, i32)) {
             ID_REGION => snip_soon(hwnd, Mode::Region, 200),
             ID_WINDOW => snip_soon(hwnd, Mode::Window, 200),
             ID_SCREEN => snip_soon(hwnd, Mode::Screen, 200),
+            ID_DELAY_3 => countdown::start(3, Mode::Region),
+            ID_DELAY_10 => countdown::start(10, Mode::Region),
+            id if (ID_RECENT..ID_RECENT + RECENT_COUNT).contains(&id) => {
+                // Reopen it in the editor; markup is saved back into the same file.
+                if let Some(path) = recent.get(id - ID_RECENT) {
+                    if let Some(img) = gallery::load(&path.to_string_lossy()) {
+                        editor::open(img, Some(path.clone()));
+                    }
+                }
+            }
             ID_SETTINGS => settings_ui::open(),
             ID_UPDATE => {
                 if APP.with(|a| a.borrow().update.is_some()) {

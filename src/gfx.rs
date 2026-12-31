@@ -122,6 +122,32 @@ impl Graphics {
         }
     }
 
+    /// A filled polygon.
+    pub fn fill_polygon(&self, pts: &[(f32, f32)], color: u32) {
+        if pts.len() < 3 {
+            return;
+        }
+        unsafe {
+            let p: Vec<PointF> = pts.iter().map(|&(x, y)| PointF { X: x, Y: y }).collect();
+            let brush = solid(color);
+            GdipFillPolygon(self.0, brush as *mut GpBrush, p.as_ptr(), p.len() as i32, FillModeAlternate);
+            GdipDeleteBrush(brush as *mut GpBrush);
+        }
+    }
+
+    /// A closed polygon outline.
+    pub fn stroke_polygon(&self, pts: &[(f32, f32)], width: f32, color: u32) {
+        if pts.len() < 2 {
+            return;
+        }
+        unsafe {
+            let p: Vec<PointF> = pts.iter().map(|&(x, y)| PointF { X: x, Y: y }).collect();
+            let pen = pen(color, width, false);
+            GdipDrawPolygon(self.0, pen, p.as_ptr(), p.len() as i32);
+            GdipDeletePen(pen);
+        }
+    }
+
     /// Arrow along a path: 2 points = straight; more = a smooth curve through them,
     /// with the head pointing along the curve's final direction.
     pub fn arrow_path(&self, pts: &[(f32, f32)], width: f32, color: u32) {
