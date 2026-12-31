@@ -162,6 +162,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     match msg {
         // Anywhere drags the window.
         WM_NCHITTEST => LRESULT(HTCAPTION as isize),
+        WM_NCLBUTTONDOWN => {
+            // Take the keyboard (Esc, Ctrl+C) before the drag starts.
+            let _ = SetForegroundWindow(hwnd);
+            let _ = SetFocus(Some(hwnd));
+            DefWindowProcW(hwnd, msg, wp, lp)
+        }
         WM_NCLBUTTONDBLCLK => {
             let _ = DestroyWindow(hwnd);
             LRESULT(0)

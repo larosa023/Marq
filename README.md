@@ -48,6 +48,7 @@ The snip is copied to the clipboard immediately and saved as a PNG to **Pictures
 | Circle | **O** | Drag; stretch for an oval, Shift = perfect circle |
 | Text | **T** | Click, type, press Enter. Click an existing label to edit it |
 | Number | **N** | Click to drop 1, 2, 3… badges |
+| Area | **Q** | Click each corner of a room, slab or any area; click the first corner (or press **Enter**) to finish. It fills in and shows square feet and perimeter (**1,500 SF · 160 LF**, or m² and m) at the scale you set with Measure. Backspace removes the last corner, Esc cancels |
 | Measure | **M** | Draw along something of known length and type its real length (e.g. `20' 6"` or `5 m`); every line after that shows real lengths. Click Measure again to reset the scale |
 | Zoom | **Z** | Drag around a small detail, then click where the 2× magnified copy should go |
 | Blur | **B** | Drag over anything private |
@@ -55,6 +56,10 @@ The snip is copied to the clipboard immediately and saved as a PNG to **Pictures
 | Crop | **C** | Drag the area to keep |
 
 Colors **1–5**, thickness **[** and **]** (or the dot button), Undo **Ctrl+Z** (undoes crops too), close **Esc**. Your marked-up image is re-copied to the clipboard automatically a moment after each change, and again when you close the window.
+
+**Pin to screen:** click **Pin** in the editor (or press **Ctrl+T**) to float the picture above every window, so a detail or schedule stays in view while you work. Drag it anywhere, scroll to resize it, Ctrl+scroll to make it see-through, double-click or **Esc** to close, right-click for copy, open in editor, actual size and opacity.
+
+**From the tray menu:** *Snip in 3 seconds* / *Snip in 10 seconds* count down first (time to open a menu or hover something), and *Recent snips* reopens one of your last eight snips in the editor.
 
 **Edit any picture:** right-click an image in File Explorer and choose **Edit with Marq** (on Windows 11 it's under *Show more options*). Your markup is copied to the clipboard and saved next to the original as *name (Marq).png*; the original is never changed. Turn the menu entry off in Settings if you don't want it.
 
